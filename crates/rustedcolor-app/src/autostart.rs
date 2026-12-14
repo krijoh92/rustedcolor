@@ -48,7 +48,7 @@ impl AutostartConfig {
     }
 
     pub fn preview_exec(&self) -> String {
-        let exe = std::env::current_exe()
+        let exe = resolve_autostart_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "rustedcolor".to_string());
         let args = self.build_args();
@@ -151,8 +151,21 @@ pub fn apply_autostart_config(cfg: &AutostartConfig) -> Result<Option<PathBuf>> 
     Ok(Some(path))
 }
 
+fn resolve_autostart_exe_from(appimage: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(path) = appimage.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(std::env::current_exe()?)
+}
+
+/// Returns the AppImage path when running from an AppImage (`APPIMAGE` env var),
+/// falling back to the current executable path otherwise.
+fn resolve_autostart_exe() -> Result<PathBuf> {
+    resolve_autostart_exe_from(std::env::var_os("APPIMAGE"))
+}
+
 pub fn enable_autostart(extra_args: &str) -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
+    let exe = resolve_autostart_exe()?;
     let exec_line = if extra_args.trim().is_empty() {
         format!("\"{}\"", exe.display())
     } else {
@@ -237,5 +250,33 @@ pub fn disable_autostart() -> Result<()> {
             std::fs::remove_file(&path)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn prefers_appimage_path_when_set() {
+        let resolved = resolve_autostart_exe_from(Some(OsString::from(
+            "/home/user/Applications/RustedColor.AppImage",
+        )))
+        .unwrap();
+        assert_eq!(
+            resolved,
+            PathBuf::from("/home/user/Applications/RustedColor.AppImage")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_current_exe_when_appimage_unset_or_empty() {
+        let current = std::env::current_exe().unwrap();
+        assert_eq!(resolve_autostart_exe_from(None).unwrap(), current);
+        assert_eq!(
+            resolve_autostart_exe_from(Some(OsString::from(""))).unwrap(),
+            current
+        );
     }
 }
