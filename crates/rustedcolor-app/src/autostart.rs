@@ -151,20 +151,93 @@ pub fn apply_autostart_config(cfg: &AutostartConfig) -> Result<Option<PathBuf>> 
     Ok(Some(path))
 }
 
+#[cfg(not(target_os = "windows"))]
+fn appimage_launcher_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("rustedcolor")
+        .join("launch-appimage.sh")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_appimage_launcher(script_path: &std::path::Path, appimage: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = appimage
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let content = format!(
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         SEARCH_DIR={}\n\
+         FALLBACK={}\n\
+         BEST=\"\"\n\
+         for f in \"$SEARCH_DIR\"/RustedColor*.AppImage; do\n\
+           [ -f \"$f\" ] && [ -x \"$f\" ] || continue\n\
+           if [ -z \"$BEST\" ] || [ \"$f\" -nt \"$BEST\" ]; then\n\
+             BEST=\"$f\"\n\
+           fi\n\
+         done\n\
+         if [ -z \"$BEST\" ] && [ -f \"$FALLBACK\" ] && [ -x \"$FALLBACK\" ]; then\n\
+           BEST=\"$FALLBACK\"\n\
+         fi\n\
+         if [ -z \"$BEST\" ]; then\n\
+           echo \"RustedColor AppImage not found in $SEARCH_DIR\" >&2\n\
+           exit 1\n\
+         fi\n\
+         exec \"$BEST\" \"$@\"\n",
+        sh_single_quote(&dir.display().to_string()),
+        sh_single_quote(&appimage.display().to_string()),
+    );
+    if let Some(parent) = script_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let needs_write = std::fs::read_to_string(script_path).ok().as_deref() != Some(content.as_str());
+    if needs_write {
+        std::fs::write(script_path, content)?;
+    }
+    let mode = std::fs::metadata(script_path)?.permissions().mode();
+    if mode & 0o111 == 0 {
+        std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 fn resolve_autostart_exe_from(appimage: Option<std::ffi::OsString>) -> Result<PathBuf> {
     if let Some(path) = appimage.filter(|v| !v.is_empty()) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = path;
+            return Ok(appimage_launcher_path());
+        }
+        #[cfg(target_os = "windows")]
         return Ok(PathBuf::from(path));
     }
     Ok(std::env::current_exe()?)
 }
 
-/// Returns the AppImage path when running from an AppImage (`APPIMAGE` env var),
-/// falling back to the current executable path otherwise.
+/// Returns the stable launcher script path when running from an AppImage
+/// (`APPIMAGE` env var), falling back to the current executable path otherwise.
 fn resolve_autostart_exe() -> Result<PathBuf> {
     resolve_autostart_exe_from(std::env::var_os("APPIMAGE"))
 }
 
 pub fn enable_autostart(extra_args: &str) -> Result<PathBuf> {
+    #[cfg(not(target_os = "windows"))]
+    let exe = if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        let launcher = appimage_launcher_path();
+        write_appimage_launcher(&launcher, &PathBuf::from(appimage))?;
+        launcher
+    } else {
+        std::env::current_exe()?
+    };
+    #[cfg(target_os = "windows")]
     let exe = resolve_autostart_exe()?;
     let exec_line = if extra_args.trim().is_empty() {
         format!("\"{}\"", exe.display())
@@ -227,8 +300,8 @@ pub fn enable_autostart(extra_args: &str) -> Result<PathBuf> {
 }
 
 /// Updates the existing autostart `.desktop` entry when running from an AppImage
-/// whose path changed (e.g., after an update renames the file or from an older
-/// build that wrote `/tmp/.mount_*`). Preserves all existing CLI arguments.
+/// so it points at the stable launcher script instead of a versioned/hashed
+/// AppImage filename or `/tmp/.mount_*`. Preserves all existing CLI arguments.
 pub fn refresh_autostart_if_appimage() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -240,7 +313,12 @@ pub fn refresh_autostart_if_appimage() -> Result<()> {
             return Ok(());
         };
         let path = autostart_desktop_path();
-        refresh_desktop_entry(&path, &PathBuf::from(appimage))
+        if !path.exists() {
+            return Ok(());
+        }
+        let launcher = appimage_launcher_path();
+        write_appimage_launcher(&launcher, &PathBuf::from(appimage))?;
+        refresh_desktop_entry(&path, &launcher)
     }
 }
 
@@ -339,6 +417,10 @@ pub fn disable_autostart() -> Result<()> {
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
+        let launcher = appimage_launcher_path();
+        if launcher.exists() {
+            let _ = std::fs::remove_file(&launcher);
+        }
         Ok(())
     }
 }
@@ -349,15 +431,53 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
-    fn prefers_appimage_path_when_set() {
+    fn prefers_stable_launcher_when_appimage_set() {
         let resolved = resolve_autostart_exe_from(Some(OsString::from(
-            "/home/user/Applications/RustedColor.AppImage",
+            "/home/user/Applications/RustedColor-v1.1.4-x86_64_deadbeef.AppImage",
         )))
         .unwrap();
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(resolved, appimage_launcher_path());
+        #[cfg(target_os = "windows")]
         assert_eq!(
             resolved,
-            PathBuf::from("/home/user/Applications/RustedColor.AppImage")
+            PathBuf::from("/home/user/Applications/RustedColor-v1.1.4-x86_64_deadbeef.AppImage")
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn appimage_launcher_picks_newest_and_forwards_args() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustedcolor-launcher-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_app = dir.join("RustedColor-v1.1.4-x86_64_oldhash.AppImage");
+        let new_app = dir.join("RustedColor-v1.1.5-x86_64_newhash.AppImage");
+        let script = dir.join("launch-appimage.sh");
+
+        std::fs::write(&old_app, "#!/usr/bin/env bash\necho \"old:$*\"\n").unwrap();
+        std::fs::set_permissions(&old_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_appimage_launcher(&script, &old_app).unwrap();
+
+        // Simulate upgrade: old AppImage removed, new hashed AppImage added.
+        std::fs::remove_file(&old_app).unwrap();
+        std::fs::write(&new_app, "#!/usr/bin/env bash\necho \"new:$*\"\n").unwrap();
+        std::fs::set_permissions(&new_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = std::process::Command::new(&script)
+            .args(["--startminimized", "--server"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "new:--startminimized --server");
     }
 
     #[test]
