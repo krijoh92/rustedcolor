@@ -121,6 +121,10 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Err(e) = autostart::refresh_autostart_if_appimage() {
+        warn!("Failed to refresh autostart entry: {e}");
+    }
+
     maybe_load_startup_profile(&args, &rm);
 
     let mut sdk = SdkServer::new(rm.clone(), args.server_host.clone(), args.server_port);

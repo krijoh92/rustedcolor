@@ -226,6 +226,96 @@ pub fn enable_autostart(extra_args: &str) -> Result<PathBuf> {
     }
 }
 
+/// Updates the existing autostart `.desktop` entry when running from an AppImage
+/// whose path changed (e.g., after an update renames the file or from an older
+/// build that wrote `/tmp/.mount_*`). Preserves all existing CLI arguments.
+pub fn refresh_autostart_if_appimage() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) else {
+            return Ok(());
+        };
+        let path = autostart_desktop_path();
+        refresh_desktop_entry(&path, &PathBuf::from(appimage))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_exec_executable(exec_value: &str, new_exe: &std::path::Path) -> String {
+    let trimmed = exec_value.trim_start();
+    let rest = if let Some(after_open) = trimmed.strip_prefix('"') {
+        let mut end = None;
+        let mut escaped = false;
+        for (i, ch) in after_open.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end = Some(i);
+                break;
+            }
+        }
+        match end {
+            Some(i) => &after_open[i + 1..],
+            None => "",
+        }
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(i) => &trimmed[i..],
+            None => "",
+        }
+    };
+    let escaped_exe = new_exe
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    if rest.is_empty() {
+        format!("\"{}\"", escaped_exe)
+    } else {
+        format!("\"{}\"{}", escaped_exe, rest)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn refresh_desktop_entry(path: &std::path::Path, new_exe: &std::path::Path) -> Result<()> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut changed = false;
+    let mut updated = String::with_capacity(content.len());
+    for chunk in content.split_inclusive('\n') {
+        let (line, ending) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        if let Some(exec_val) = line.strip_prefix("Exec=") {
+            let new_exec = replace_exec_executable(exec_val, new_exe);
+            if new_exec != exec_val {
+                changed = true;
+            }
+            updated.push_str("Exec=");
+            updated.push_str(&new_exec);
+        } else {
+            updated.push_str(line);
+        }
+        updated.push_str(ending);
+    }
+    if changed {
+        std::fs::write(path, updated)?;
+    }
+    Ok(())
+}
+
 pub fn disable_autostart() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -278,5 +368,51 @@ mod tests {
             resolve_autostart_exe_from(Some(OsString::from(""))).unwrap(),
             current
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn refresh_desktop_entry_updates_stale_path_and_preserves_args() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustedcolor-autostart-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let desktop = dir.join("rustedcolor.desktop");
+        std::fs::write(
+            &desktop,
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=RustedColor\n\
+             Exec=\"/tmp/.mount_RusteddBMJMo/usr/bin/rustedcolor\" --startminimized --server\n\
+             X-GNOME-Autostart-enabled=true\n",
+        )
+        .unwrap();
+
+        refresh_desktop_entry(
+            &desktop,
+            std::path::Path::new("/home/user/Applications/RustedColor-v1.1.3.AppImage"),
+        )
+        .unwrap();
+
+        let got = std::fs::read_to_string(&desktop).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.contains(
+            "Exec=\"/home/user/Applications/RustedColor-v1.1.3.AppImage\" --startminimized --server\n"
+        ));
+        assert!(got.contains("X-GNOME-Autostart-enabled=true\n"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn refresh_desktop_entry_noop_when_missing() {
+        let desktop = std::env::temp_dir().join(format!(
+            "rustedcolor-autostart-missing-{}.desktop",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&desktop);
+        refresh_desktop_entry(&desktop, std::path::Path::new("/new.AppImage")).unwrap();
+        assert!(!desktop.exists());
     }
 }
