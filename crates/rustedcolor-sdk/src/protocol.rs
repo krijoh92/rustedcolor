@@ -265,6 +265,9 @@ pub fn serialize_controller_data(state: &ControllerState, protocol_version: u32)
     }
 
     if protocol_version >= 5 {
+        // LED display (alternate) names come before the flags. There are none to offer, but
+        // the count is not optional: without it a client reads the flags as the count.
+        body.write_u16::<LittleEndian>(0).unwrap();
         body.write_u32::<LittleEndian>(state.flags.bits()).unwrap();
     }
 
@@ -273,4 +276,44 @@ pub fn serialize_controller_data(state: &ControllerState, protocol_version: u32)
     out.write_u32::<LittleEndian>(total_size).unwrap();
     out.extend_from_slice(&body);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustedcolor_core::{ControllerFlags, Led, Zone};
+
+    fn two_led_controller() -> ControllerState {
+        let mut state = ControllerState {
+            name: "Test".into(),
+            flags: ControllerFlags::LOCAL,
+            zones: vec![Zone { name: "Z".into(), leds_min: 2, leds_max: 2, leds_count: 2, ..Default::default() }],
+            leds: vec![Led { name: "A".into(), value: 0 }, Led { name: "B".into(), value: 1 }],
+            ..Default::default()
+        };
+        state.setup_colors();
+        state.colors[1] = RgbColor::from_rgb(1, 2, 3);
+        state
+    }
+
+    /// What follows the last colour: nothing up to protocol 4; from 5 on, the number of LED
+    /// display names (u16), then the controller flags (u32), as in OpenRGBSDK.md.
+    #[test]
+    fn controller_data_ends_with_led_display_names_then_flags_from_protocol_5() {
+        let state = two_led_controller();
+        let colours: &[u8] = &[2, 0, 0, 0, 0, 0, 1, 2, 3, 0];
+
+        let v4 = serialize_controller_data(&state, 4);
+        assert!(v4.ends_with(colours));
+
+        let v5 = serialize_controller_data(&state, 5);
+        let tail = [colours, &[0, 0], &ControllerFlags::LOCAL.bits().to_le_bytes()].concat();
+        assert!(v5.ends_with(&tail), "tail is {:02x?}", &v5[v5.len() - tail.len()..]);
+        // Zone flags are the only other protocol 5 addition: one u32 per zone.
+        assert_eq!(v5.len(), v4.len() + 4 + 2 + 4);
+
+        for data in [&v4, &v5] {
+            assert_eq!(u32::from_le_bytes(data[..4].try_into().unwrap()) as usize, data.len());
+        }
+    }
 }
