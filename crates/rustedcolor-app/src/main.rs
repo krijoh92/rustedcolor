@@ -1,6 +1,7 @@
 mod autostart;
 mod cli;
 mod gui;
+mod gui_worker;
 mod icons;
 mod ipc;
 mod theme;

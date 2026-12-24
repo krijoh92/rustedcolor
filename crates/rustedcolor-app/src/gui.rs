@@ -1,15 +1,24 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rustedcolor_core::{MatrixMap, ModeFlags, RgbColor};
+use rustedcolor_core::{ControllerState, MatrixMap, ModeFlags, RgbColor};
 use rustedcolor_effects::{ZoneTarget, available_effects};
 use rustedcolor_hardware_sync::{ColorStop, SyncZoneTarget};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::gui_worker::{GuiWorker, apply_optimistic, touches_hardware};
 use crate::icons;
 use crate::ipc::{IpcClient, IpcRequest, IpcResponse, UiSnapshot};
 use crate::theme::{
     AppTheme, Palette, apply_theme, card_frame, danger_btn, pill_badge, primary_btn, secondary_btn,
     success_btn,
 };
+
+/// What the pointer is doing on an LED strip this frame.
+struct StripInteraction {
+    /// LED under the pointer.
+    hovered: Option<usize>,
+    /// LED under the pointer while the button is down.
+    pressed: Option<usize>,
+}
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum Tab {
@@ -37,7 +46,11 @@ const PRESET_SWATCHES: &[(&str, [u8; 3])] = &[
 pub struct RustedColorGui {
     client: IpcClient,
     snap: UiSnapshot,
-    last_refresh: Instant,
+    /// Runs hardware requests and the snapshot poll off the UI thread.
+    worker: GuiWorker,
+    next_seq: u64,
+    /// Hardware requests queued but not yet reflected in a snapshot, shown optimistically.
+    pending: Vec<(u64, IpcRequest)>,
     active_tab: Tab,
     theme: AppTheme,
 
@@ -46,6 +59,10 @@ pub struct RustedColorGui {
     selected_zone: Option<usize>,
     picker_rgb: [u8; 3],
     status_msg: String,
+    /// Device and LED last painted in the current drag, to fill the gap up to the next one.
+    last_paint: Option<(usize, usize)>,
+    /// LED under the pointer on the last frame.
+    hover_led: Option<usize>,
 
     // Effects tab state
     selected_effect_id: Option<u64>,
@@ -76,16 +93,22 @@ impl RustedColorGui {
         let first_effect = snap.effects.first().map(|e| e.id);
         let first_measure = snap.measures.first().map(|m| m.id);
 
+        let worker = GuiWorker::spawn(client.clone(), cc.egui_ctx.clone());
+
         Self {
             client,
             snap,
-            last_refresh: Instant::now(),
+            worker,
+            next_seq: 0,
+            pending: Vec::new(),
             active_tab: Tab::Devices,
             theme,
             selected_device: 0,
             selected_zone: None,
             picker_rgb: [88, 166, 255],
             status_msg: "Connected to RustedColor daemon".into(),
+            last_paint: None,
+            hover_led: None,
             selected_effect_id: first_effect,
             add_effect_class: "RainbowWave".into(),
             selected_measure_id: first_measure,
@@ -95,10 +118,52 @@ impl RustedColorGui {
         }
     }
 
+    /// Fetch a snapshot on the UI thread. Only used right after a request that has to be
+    /// answered before the next frame; everything else comes from the worker.
     fn refresh_snapshot(&mut self) {
+        // A snapshot the worker started fetching before this one is older: have it ignored.
+        self.worker.bump_epoch();
         if let Ok(IpcResponse::Snapshot(s)) = self.client.call(&IpcRequest::GetSnapshot) {
             self.snap = *s;
-            self.last_refresh = Instant::now();
+            self.reapply_pending();
+        }
+    }
+
+    fn reapply_pending(&mut self) {
+        for (_, req) in &self.pending {
+            apply_optimistic(&mut self.snap, req);
+        }
+    }
+
+    /// Take the worker's newest snapshot and status line, if it has any.
+    fn poll_worker(&mut self) {
+        let (published, status) = self.worker.take();
+        if let Some(status) = status {
+            self.status_msg = status;
+        }
+        if let Some(published) = published
+            && published.epoch >= self.worker.current_epoch()
+        {
+            self.snap = published.snapshot;
+            self.pending.retain(|(seq, _)| *seq > published.done_seq);
+            self.reapply_pending();
+        }
+    }
+
+    /// Queue a hardware request on the worker and show its effect straight away.
+    fn send_async(&mut self, req: IpcRequest) {
+        self.next_seq += 1;
+        apply_optimistic(&mut self.snap, &req);
+        self.pending.push((self.next_seq, req.clone()));
+        self.worker.submit(self.next_seq, req);
+    }
+
+    /// Hardware requests go to the worker; the rest are quick and are answered in place.
+    fn dispatch(&mut self, req: IpcRequest) {
+        if touches_hardware(&req) {
+            self.send_async(req);
+        } else {
+            let _ = self.send(req);
         }
     }
 
@@ -167,25 +232,29 @@ impl RustedColorGui {
         (global < total_leds).then_some(global)
     }
 
-    fn draw_led_strip(ui: &mut egui::Ui, p: Palette, colors: &[RgbColor], height: f32) -> Option<usize> {
+    /// Draw `colors` as a strip. With more LEDs than pixels, one segment per pixel column is
+    /// drawn (each showing the LED under its left edge) instead of thousands of slivers.
+    fn draw_led_strip(ui: &mut egui::Ui, p: Palette, colors: &[RgbColor], height: f32) -> StripInteraction {
         let desired = Vec2::new(ui.available_width().max(140.0), height);
         let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(8), p.canvas);
         let inner = rect.shrink(3.0);
-        if !colors.is_empty() {
-            let n = colors.len();
-            let gap = if n <= 40 { 2.0 } else { 0.0 };
-            let step = inner.width() / n as f32;
-            for (i, &c) in colors.iter().enumerate() {
-                let x0 = inner.left() + i as f32 * step + gap * 0.5;
-                let x1 = (inner.left() + (i + 1) as f32 * step - gap * 0.5).max(x0 + 1.0);
+        let n = colors.len();
+        if n > 0 {
+            let segments = n.min((inner.width().floor() as usize).max(1));
+            let gap = if segments <= 40 { 2.0 } else { 0.0 };
+            let rounding = if segments <= 40 { CornerRadius::same(4) } else { CornerRadius::ZERO };
+            let step = inner.width() / segments as f32;
+            for seg_idx in 0..segments {
+                let led = if segments == n { seg_idx } else { seg_idx * n / segments };
+                let x0 = inner.left() + seg_idx as f32 * step + gap * 0.5;
+                let x1 = (inner.left() + (seg_idx + 1) as f32 * step - gap * 0.5).max(x0 + 1.0);
                 let seg = egui::Rect::from_min_max(
                     egui::pos2(x0, inner.top()),
                     egui::pos2(x1, inner.bottom()),
                 );
-                let rounding = if n <= 40 { CornerRadius::same(4) } else { CornerRadius::ZERO };
-                painter.rect_filled(seg, rounding, Self::rgb_to_egui(c));
+                painter.rect_filled(seg, rounding, Self::rgb_to_egui(colors[led]));
             }
         }
         painter.rect_stroke(
@@ -194,12 +263,38 @@ impl RustedColorGui {
             Stroke::new(1.0_f32, p.border),
             egui::StrokeKind::Inside,
         );
-        if (resp.clicked() || resp.dragged())
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            return Self::map_strip_x_to_led_idx(pos.x, inner.left(), inner.width(), colors.len());
+        let led_at = |pos: egui::Pos2| Self::map_strip_x_to_led_idx(pos.x, inner.left(), inner.width(), n);
+        let hovered = resp.hover_pos().and_then(led_at);
+        let pressed = if resp.clicked() || resp.dragged() {
+            resp.interact_pointer_pos().and_then(led_at)
+        } else {
+            None
+        };
+        // Mark the LED under the pointer, so it is clear which one a click will paint.
+        if let Some(led) = pressed.or(hovered) {
+            let step = inner.width() / n as f32;
+            let x0 = inner.left() + led as f32 * step;
+            let mark = egui::Rect::from_min_max(
+                egui::pos2(x0, inner.top()),
+                egui::pos2((x0 + step).max(x0 + 2.0), inner.bottom()),
+            );
+            painter.rect_stroke(mark, CornerRadius::same(2), Stroke::new(1.5_f32, p.text), egui::StrokeKind::Outside);
         }
-        None
+        StripInteraction { hovered, pressed }
+    }
+
+    /// The LEDs a press on `led` should paint: every LED from the last one painted in this drag
+    /// up to `led`, so a fast drag leaves no gaps, minus those that already have the colour.
+    pub(crate) fn leds_to_paint(
+        last_painted: Option<usize>,
+        led: usize,
+        colors: &[RgbColor],
+        color: RgbColor,
+    ) -> Vec<usize> {
+        let from = last_painted.unwrap_or(led);
+        (from.min(led)..=from.max(led))
+            .filter(|&i| colors.get(i).is_some_and(|c| *c != color))
+            .collect()
     }
 
     fn draw_led_matrix(
@@ -291,7 +386,25 @@ impl RustedColorGui {
     }
 
     fn ui_devices(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let controllers = self.snap.controllers.clone();
+        // Lend the controllers to the frame instead of cloning them: a clone copies a name per
+        // LED for every device, every frame, which is what made large devices slow to draw.
+        let controllers = std::mem::take(&mut self.snap.controllers);
+        let pending_req = self.ui_devices_inner(ui, p, &controllers);
+        // Unless a request answered in place has just fetched newer ones, give them back.
+        if self.snap.controllers.is_empty() {
+            self.snap.controllers = controllers;
+        }
+        if let Some(req) = pending_req {
+            self.dispatch(req);
+        }
+    }
+
+    fn ui_devices_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        controllers: &[ControllerState],
+    ) -> Option<IpcRequest> {
         let mut pending_req: Option<IpcRequest> = None;
 
         egui::SidePanel::left("devices_list")
@@ -401,23 +514,43 @@ impl RustedColorGui {
                             });
                         });
                         ui.add_space(10.0);
-                        ui.label(RichText::new("Click or drag on LEDs to paint single LEDs:").size(12.0).color(p.text_muted));
-                        if let Some(led_idx) = Self::draw_led_strip(ui, p, &snapshot.colors, 28.0) {
-                            pending_req = Some(IpcRequest::SetSingleLed {
-                                device: dev_idx,
-                                led: led_idx,
-                                color: col,
-                            });
+                        let hint = match self.hover_led {
+                            Some(led) => {
+                                let zone = snapshot
+                                    .zones
+                                    .iter()
+                                    .find(|z| led >= z.start_idx && led < z.start_idx + z.leds_count as usize)
+                                    .map(|z| format!(" • {}", z.name))
+                                    .unwrap_or_default();
+                                format!("LED {} of {}{} — click or drag to paint", led + 1, snapshot.colors.len(), zone)
+                            }
+                            None => "Click or drag on LEDs to paint them:".to_string(),
+                        };
+                        ui.label(RichText::new(hint).size(12.0).color(p.text_muted));
+                        let strip = Self::draw_led_strip(ui, p, &snapshot.colors, 28.0);
+                        self.hover_led = strip.hovered;
+                        match strip.pressed {
+                            Some(led) => {
+                                let last = self.last_paint.filter(|(d, _)| *d == dev_idx).map(|(_, l)| l);
+                                let leds = Self::leds_to_paint(last, led, &snapshot.colors, col);
+                                if !leds.is_empty() {
+                                    pending_req = Some(IpcRequest::SetLeds { device: dev_idx, leds, color: col });
+                                }
+                                self.last_paint = Some((dev_idx, led));
+                            }
+                            None => self.last_paint = None,
                         }
                         if let Some(z_idx) = self.selected_zone
                             && let Some(zone) = snapshot.zones.get(z_idx)
                             && let Some(ref mm) = zone.matrix_map
                         {
                             ui.add_space(8.0);
-                            if let Some(led_idx) = Self::draw_led_matrix(ui, p, zone.start_idx, mm, &snapshot.colors) {
-                                pending_req = Some(IpcRequest::SetSingleLed {
+                            if let Some(led_idx) = Self::draw_led_matrix(ui, p, zone.start_idx, mm, &snapshot.colors)
+                                && snapshot.colors.get(led_idx) != Some(&col)
+                            {
+                                pending_req = Some(IpcRequest::SetLeds {
                                     device: dev_idx,
-                                    led: led_idx,
+                                    leds: vec![led_idx],
                                     color: col,
                                 });
                             }
@@ -576,14 +709,30 @@ impl RustedColorGui {
                 });
             });
 
-        if let Some(req) = pending_req {
-            let _ = self.send(req);
-        }
+        pending_req
     }
 
     fn ui_effects(&mut self, ui: &mut egui::Ui, p: Palette) {
+        // Lend the controllers to the frame instead of cloning them: a clone copies a name per
+        // LED for every device, every frame, which is what made large devices slow to draw.
+        let controllers = std::mem::take(&mut self.snap.controllers);
+        let pending_req = self.ui_effects_inner(ui, p, &controllers);
+        // Unless a request answered in place has just fetched newer ones, give them back.
+        if self.snap.controllers.is_empty() {
+            self.snap.controllers = controllers;
+        }
+        if let Some(req) = pending_req {
+            self.dispatch(req);
+        }
+    }
+
+    fn ui_effects_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        controllers: &[ControllerState],
+    ) -> Option<IpcRequest> {
         let mut pending_req: Option<IpcRequest> = None;
-        let controllers = self.snap.controllers.clone();
 
         egui::SidePanel::left("effects_list")
             .resizable(true)
@@ -758,7 +907,7 @@ impl RustedColorGui {
                         ui.label(RichText::new(format!("{}  Target Zones", icons::DEVICES)).size(15.0).strong());
                         changed |= ui.checkbox(&mut inst.select_all, "Apply to All Controller Zones").changed();
                         if !inst.select_all {
-                            for st in &controllers {
+                            for st in controllers {
                                 let icon = icons::device_icon(st.device_type);
                                 for (z_idx, zone) in st.zones.iter().enumerate() {
                                     let existing = inst
@@ -800,14 +949,30 @@ impl RustedColorGui {
                 }
             });
 
-        if let Some(req) = pending_req {
-            let _ = self.send(req);
-        }
+        pending_req
     }
 
     fn ui_hardware_sync(&mut self, ui: &mut egui::Ui, p: Palette) {
+        // Lend the controllers to the frame instead of cloning them: a clone copies a name per
+        // LED for every device, every frame, which is what made large devices slow to draw.
+        let controllers = std::mem::take(&mut self.snap.controllers);
+        let pending_req = self.ui_hardware_sync_inner(ui, p, &controllers);
+        // Unless a request answered in place has just fetched newer ones, give them back.
+        if self.snap.controllers.is_empty() {
+            self.snap.controllers = controllers;
+        }
+        if let Some(req) = pending_req {
+            self.dispatch(req);
+        }
+    }
+
+    fn ui_hardware_sync_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        controllers: &[ControllerState],
+    ) -> Option<IpcRequest> {
         let mut pending_req: Option<IpcRequest> = None;
-        let controllers = self.snap.controllers.clone();
         let hw_devices = self.snap.hw_devices.clone();
 
         egui::SidePanel::left("hwsync_list")
@@ -1006,7 +1171,7 @@ impl RustedColorGui {
                         ui.label(RichText::new(format!("{}  Target Zones", icons::DEVICES)).size(15.0).strong());
                         changed |= ui.checkbox(&mut m.select_all, "Apply to All Controller Zones").changed();
                         if !m.select_all {
-                            for st in &controllers {
+                            for st in controllers {
                                 let icon = icons::device_icon(st.device_type);
                                 for (z_idx, zone) in st.zones.iter().enumerate() {
                                     let existing = m
@@ -1057,9 +1222,7 @@ impl RustedColorGui {
                 }
             });
 
-        if let Some(req) = pending_req {
-            let _ = self.send(req);
-        }
+        pending_req
     }
 
     fn ui_profiles(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -1129,7 +1292,7 @@ impl RustedColorGui {
         });
 
         if let Some(req) = pending_req {
-            let _ = self.send(req);
+            self.dispatch(req);
         }
     }
 
@@ -1186,7 +1349,7 @@ impl RustedColorGui {
         });
 
         if let Some(req) = pending_req {
-            let _ = self.send(req);
+            self.dispatch(req);
         }
     }
 
@@ -1348,16 +1511,14 @@ impl RustedColorGui {
         });
 
         if let Some(req) = pending_req {
-            let _ = self.send(req);
+            self.dispatch(req);
         }
     }
 }
 
 impl eframe::App for RustedColorGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_refresh.elapsed() >= Duration::from_millis(80) {
-            self.refresh_snapshot();
-        }
+        self.poll_worker();
 
         // Native Wayland close/minimize-to-tray:
         // - If minimize_to_tray is enabled: exiting this --window child destroys the Wayland surface
@@ -1454,6 +1615,21 @@ impl eframe::App for RustedColorGui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_paints_every_led_it_passed_and_skips_those_already_painted() {
+        let red = RgbColor::RED;
+        let mut colors = vec![RgbColor::BLACK; 10];
+        // A plain click paints the one LED.
+        assert_eq!(RustedColorGui::leds_to_paint(None, 4, &colors, red), vec![4]);
+        // The pointer jumped from LED 4 to LED 8 between two frames: fill the gap, either way round.
+        colors[4] = red;
+        assert_eq!(RustedColorGui::leds_to_paint(Some(4), 8, &colors, red), vec![5, 6, 7, 8]);
+        assert_eq!(RustedColorGui::leds_to_paint(Some(8), 5, &colors, red), vec![5, 6, 7, 8]);
+        // Holding still on a painted LED asks for nothing, and a stale index is ignored.
+        assert!(RustedColorGui::leds_to_paint(Some(4), 4, &colors, red).is_empty());
+        assert_eq!(RustedColorGui::leds_to_paint(Some(8), 12, &colors, red), vec![8, 9]);
+    }
 
     #[test]
     fn strip_x_mapping_handles_empty_zone_and_bounds() {

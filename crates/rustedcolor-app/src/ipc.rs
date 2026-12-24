@@ -103,6 +103,8 @@ pub enum IpcRequest {
     SetAllLeds { device: usize, color: RgbColor },
     SetZoneLeds { device: usize, zone: usize, color: RgbColor },
     SetSingleLed { device: usize, led: usize, color: RgbColor },
+    /// Set several LEDs to one colour with a single device update.
+    SetLeds { device: usize, leds: Vec<usize>, color: RgbColor },
     SetMode { device: usize, mode_idx: usize, brightness: Option<u32>, speed: Option<u32> },
     SetCustomMode { device: usize },
     SaveMode { device: usize },
@@ -351,6 +353,29 @@ impl DaemonContext {
                         }
                     } else {
                         IpcResponse::Err("LED index out of range".into())
+                    }
+                } else {
+                    IpcResponse::Err("Device index out of range".into())
+                }
+            }
+            IpcRequest::SetLeds { device, leds, color } => {
+                self.effects.lock().stop_all();
+                self.hw_sync.lock().stop_all();
+                if let Some(ctrl_arc) = self.rm.get_controller(device) {
+                    let mut ctrl = ctrl_arc.lock();
+                    let painted = leds
+                        .iter()
+                        .filter(|&&led| ctrl.state_mut().set_led(led, color).is_ok())
+                        .count();
+                    if painted == 0 {
+                        IpcResponse::Err("LED index out of range".into())
+                    } else {
+                        match ctrl.device_update_leds() {
+                            Ok(()) => IpcResponse::Ok {
+                                message: format!("Painted {} LED(s) -> {}", painted, color.to_hex()),
+                            },
+                            Err(e) => IpcResponse::Err(format!("LED update failed: {e}")),
+                        }
                     }
                 } else {
                     IpcResponse::Err("Device index out of range".into())
@@ -673,6 +698,7 @@ pub fn start_ipc_server(_sock_path: PathBuf, daemon: Arc<DaemonContext>) -> Resu
 }
 
 /// Persistent client used by the `--window` GUI process.
+#[derive(Clone)]
 pub struct IpcClient {
     #[cfg(unix)]
     sock_path: PathBuf,
