@@ -30,6 +30,59 @@ pub struct SavedController {
     pub colors: Vec<RgbColor>,
 }
 
+/// What tells one controller from another when a profile is loaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ControllerIdentity {
+    name: String,
+    location: String,
+    serial: String,
+}
+
+impl ControllerIdentity {
+    fn of(state: &crate::controller::ControllerState) -> Self {
+        Self {
+            name: state.name.clone(),
+            location: state.location.clone(),
+            serial: state.serial.clone(),
+        }
+    }
+}
+
+/// Which live controller each saved entry belongs to; no controller is given out twice.
+///
+/// Identical devices (four DIMMs, two hubs) share a name, so the name alone would give every
+/// saved entry to the first of them. Entries whose location or serial still matches a
+/// controller are settled first. The rest are handed out in order among what is left of that
+/// name, which is right as long as detection order has not changed.
+fn assign_saved_controllers(
+    saved: &[ControllerIdentity],
+    live: &[ControllerIdentity],
+) -> Vec<Option<usize>> {
+    let same = |a: &str, b: &str| !a.is_empty() && a == b;
+    let mut used = vec![false; live.len()];
+    let mut assigned = vec![None; saved.len()];
+    for exact in [true, false] {
+        for (slot, wanted) in assigned.iter_mut().zip(saved) {
+            if slot.is_some() {
+                continue;
+            }
+            let hit = (0..live.len()).find(|&i| {
+                let candidate = &live[i];
+                !used[i]
+                    && candidate.name == wanted.name
+                    && (!exact
+                        || same(&candidate.location, &wanted.location)
+                        || same(&candidate.serial, &wanted.serial))
+            });
+            if let Some(i) = hit {
+                used[i] = true;
+                *slot = Some(i);
+            }
+        }
+    }
+    assigned
+}
+
 /// Manages OpenRGB profiles under `<config_dir>/profiles/*.json`.
 #[derive(Clone, Debug)]
 pub struct ProfileManager {
@@ -117,15 +170,25 @@ impl ProfileManager {
             bail!("invalid profile JSON: missing 'controllers'");
         };
 
-        for saved in saved_list {
-            let saved_name = saved.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(ctrl_arc) = controllers
-                .iter()
-                .find(|c| c.lock().state().name == saved_name)
-            else {
+        let live: Vec<ControllerIdentity> = controllers
+            .iter()
+            .map(|c| ControllerIdentity::of(c.lock().state()))
+            .collect();
+        let wanted: Vec<ControllerIdentity> = saved_list
+            .iter()
+            .map(|saved| {
+                let field = |key: &str| saved.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                ControllerIdentity { name: field("name"), location: field("location"), serial: field("serial") }
+            })
+            .collect();
+        let assigned = assign_saved_controllers(&wanted, &live);
+
+        for ((saved, wanted), assigned) in saved_list.iter().zip(&wanted).zip(assigned) {
+            let saved_name = wanted.name.as_str();
+            let Some(idx) = assigned else {
                 continue;
             };
-            let mut ctrl = ctrl_arc.lock();
+            let mut ctrl = controllers[idx].lock();
             // Resize zones if specified in our format or C++ OpenRGB format.
             if let Some(sizes) = saved.get("zone_sizes").and_then(|v| v.as_array()) {
                 for (z_idx, sz) in sizes.iter().enumerate() {
@@ -180,5 +243,53 @@ impl ProfileManager {
             self.active_profile = None;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str, location: &str) -> ControllerIdentity {
+        ControllerIdentity { name: name.into(), location: location.into(), serial: String::new() }
+    }
+
+    fn resolve(saved: &[ControllerIdentity], live: &[ControllerIdentity]) -> Vec<Option<usize>> {
+        assign_saved_controllers(saved, live)
+    }
+
+    #[test]
+    fn identical_devices_each_get_their_own_saved_entry() {
+        let live = [id("ENE DRAM", "I2C 0x70"), id("ENE DRAM", "I2C 0x71"), id("Hub", "HID 1"), id("ENE DRAM", "I2C 0x72")];
+
+        // Saved in another order: the location decides.
+        let saved = [id("ENE DRAM", "I2C 0x72"), id("ENE DRAM", "I2C 0x70"), id("ENE DRAM", "I2C 0x71")];
+        assert_eq!(resolve(&saved, &live), [Some(3), Some(0), Some(1)]);
+
+        // A profile whose locations are missing or written differently (one saved by C++
+        // OpenRGB): each entry still gets a controller of its own, in order.
+        let saved = [id("ENE DRAM", ""), id("ENE DRAM", "address 0x71"), id("ENE DRAM", "")];
+        assert_eq!(resolve(&saved, &live), [Some(0), Some(1), Some(3)]);
+
+        // An entry with a matching location keeps its controller even when a vaguer entry
+        // comes first: exact matches are settled before the rest are handed out.
+        let saved = [id("ENE DRAM", ""), id("ENE DRAM", "I2C 0x70"), id("ENE DRAM", "")];
+        assert_eq!(resolve(&saved, &live), [Some(1), Some(0), Some(3)]);
+
+        // More saved entries than devices, and unknown names, find nothing.
+        let saved = [id("Hub", ""), id("Hub", ""), id("Gone", "")];
+        assert_eq!(resolve(&saved, &live), [Some(2), None, None]);
+    }
+
+    #[test]
+    fn a_serial_number_identifies_a_device_that_moved_ports() {
+        let with_serial = |name: &str, location: &str, serial: &str| ControllerIdentity {
+            name: name.into(),
+            location: location.into(),
+            serial: serial.into(),
+        };
+        let live = [with_serial("Hub", "HID: /dev/hidraw3", "AAA"), with_serial("Hub", "HID: /dev/hidraw7", "BBB")];
+        let saved = [with_serial("Hub", "HID: /dev/hidraw1", "BBB"), with_serial("Hub", "HID: /dev/hidraw2", "AAA")];
+        assert_eq!(resolve(&saved, &live), [Some(1), Some(0)]);
     }
 }
