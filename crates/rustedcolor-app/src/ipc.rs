@@ -396,7 +396,10 @@ impl DaemonContext {
             }
             IpcRequest::ResizeZone { device, zone, size } => {
                 if let Some(ctrl_arc) = self.rm.get_controller(device) {
-                    match ctrl_arc.lock().resize_zone(zone, size) {
+                    // The guard must be gone before save_zone_sizes(), which locks every
+                    // controller: as the scrutinee of the match it would live to the end of it.
+                    let resized = ctrl_arc.lock().resize_zone(zone, size);
+                    match resized {
                         Ok(()) => {
                             let _ = self.rm.save_zone_sizes();
                             IpcResponse::Ok { message: format!("Resized zone {} -> {} LEDs", zone, size) }
@@ -768,5 +771,40 @@ mod tests {
             other => panic!("unexpected response: {:?}", other),
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Resizing a zone used to hang: the handler still held the controller's lock when it
+    /// saved the zone sizes, which locks every controller.
+    #[test]
+    fn resizing_a_zone_returns_and_saves_the_size() {
+        let cfg = std::env::temp_dir().join(format!("rustedcolor-resize-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let rm = ResourceManager::new(Some(cfg.clone()));
+        rm.add_controller(Box::new(VirtualController::new("Virtual Strip", 20)));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let daemon = Arc::new(DaemonContext {
+            effects: Mutex::new(EffectsEngine::new(rm.clone())),
+            hw_sync: Mutex::new(HardwareSyncEngine::new(rm.clone())),
+            sdk: Mutex::new(SdkServer::new(rm.clone(), "127.0.0.1", 0)),
+            rm,
+            tray_tx: tx,
+        });
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = daemon.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(worker.handle(IpcRequest::ResizeZone { device: 0, zone: 0, size: 33 }));
+        });
+        let resp = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("ResizeZone did not return: it deadlocked");
+        assert!(matches!(resp, IpcResponse::Ok { .. }), "unexpected response: {resp:?}");
+
+        let ctrl = daemon.rm.get_controller(0).unwrap();
+        assert_eq!(ctrl.lock().state().zones[0].leds_count, 33);
+        assert_eq!(ctrl.lock().state().colors.len(), 33);
+        let saved = daemon.rm.settings.read().load_zone_sizes();
+        assert_eq!(saved["Virtual Strip"].values().copied().collect::<Vec<_>>(), [33]);
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }
