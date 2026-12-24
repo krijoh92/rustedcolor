@@ -46,6 +46,19 @@ impl ProfileManager {
         }
     }
 
+    /// The file a profile called `name` lives in.
+    ///
+    /// Names reach this from the SDK server and the command line, so one that would leave the
+    /// profiles directory is refused: `../OpenRGB` would otherwise name the settings file, and
+    /// an absolute path would replace the directory altogether.
+    fn profile_path(&self, name: &str) -> Result<PathBuf> {
+        let leaves_dir = name.contains(['/', '\\']) || matches!(name, "." | "..");
+        if name.is_empty() || leaves_dir || name.contains(char::is_control) {
+            bail!("invalid profile name {name:?}");
+        }
+        Ok(self.profiles_dir.join(format!("{name}.json")))
+    }
+
     pub fn active_profile(&self) -> Option<&str> {
         self.active_profile.as_deref()
     }
@@ -71,6 +84,7 @@ impl ProfileManager {
         name: &str,
         controllers: &[Arc<Mutex<Box<dyn RgbController>>>],
     ) -> Result<PathBuf> {
+        let path = self.profile_path(name)?;
         std::fs::create_dir_all(&self.profiles_dir)?;
         let saved: Vec<SavedController> = controllers
             .iter()
@@ -94,7 +108,6 @@ impl ProfileManager {
             profile_version: 6,
             controllers: saved,
         };
-        let path = self.profiles_dir.join(format!("{}.json", name));
         let json = serde_json::to_string_pretty(&profile)?;
         std::fs::write(&path, json)?;
         self.active_profile = Some(name.to_string());
@@ -107,7 +120,7 @@ impl ProfileManager {
         name: &str,
         controllers: &[Arc<Mutex<Box<dyn RgbController>>>],
     ) -> Result<()> {
-        let path = self.profiles_dir.join(format!("{}.json", name));
+        let path = self.profile_path(name)?;
         if !path.exists() {
             bail!("profile '{}' not found at {}", name, path.display());
         }
@@ -172,7 +185,7 @@ impl ProfileManager {
     }
 
     pub fn delete_profile(&mut self, name: &str) -> Result<()> {
-        let path = self.profiles_dir.join(format!("{}.json", name));
+        let path = self.profile_path(name)?;
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
@@ -180,5 +193,46 @@ impl ProfileManager {
             self.active_profile = None;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustedcolor-profile-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn profile_names_cannot_leave_the_profiles_directory() {
+        let dir = temp_config_dir("names");
+        let settings = dir.join("OpenRGB.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let outside = dir.join("outside.json");
+        let mut pm = ProfileManager::new(&dir);
+
+        let absolute = outside.with_extension("").to_string_lossy().into_owned();
+        for bad in ["", ".", "..", "../OpenRGB", "..\\OpenRGB", "a/b", "nul\0byte", absolute.as_str()] {
+            assert!(pm.save_profile(bad, &[]).is_err(), "save accepted {bad:?}");
+            assert!(pm.load_profile(bad, &[]).is_err(), "load accepted {bad:?}");
+            assert!(pm.delete_profile(bad).is_err(), "delete accepted {bad:?}");
+        }
+        assert!(settings.exists(), "the settings file was deleted");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}");
+        assert!(!outside.exists());
+
+        // Ordinary names, including ones with dots and spaces, still work.
+        for good in ["default", "night mode", "v1.2", "..hidden"] {
+            let path = pm.save_profile(good, &[]).unwrap();
+            assert_eq!(path.parent(), Some(dir.join("profiles").as_path()));
+            pm.load_profile(good, &[]).unwrap();
+            pm.delete_profile(good).unwrap();
+            assert!(!path.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
