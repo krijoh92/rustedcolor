@@ -1,14 +1,14 @@
 use anyhow::Result;
-use rustedcolor_core::{ResourceManager, RgbColor};
+use rustedcolor_core::{DeviceFlusher, ResourceManager, RgbColor};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::color_map::{ColorStop, MeasureColor};
 use crate::providers::{HardwareDevice, HardwareMonitor};
@@ -47,6 +47,19 @@ pub struct MeasureEntry {
     #[serde(skip)]
     last_frame: Option<Instant>,
 }
+
+/// How long the render loop sleeps: until the next frame is due, so that a frame is not up
+/// to a whole fixed tick late, but never spinning, and rarely when nothing is running.
+fn pause_until(next_due: Option<Instant>, any_running: bool) -> Duration {
+    if !any_running {
+        return Duration::from_millis(50);
+    }
+    let wait = next_due.map_or(Duration::from_millis(10), |due| due.saturating_duration_since(Instant::now()));
+    wait.clamp(Duration::from_millis(1), Duration::from_millis(10))
+}
+
+/// Longest a controller goes without a device write while something drives it.
+const KEEPALIVE: Duration = Duration::from_secs(1);
 
 impl Default for MeasureEntry {
     fn default() -> Self {
@@ -125,13 +138,22 @@ impl HardwareSyncEngine {
             .name("rustedcolor-hardware-sync".into())
             .spawn(move || {
                 info!("Embedded OpenRGB Hardware Sync thread started");
+                // Device writes happen on a thread per controller, so a slow device limits
+                // its own frame rate and not everyone's.
+                let flusher = DeviceFlusher::new("Hardware Sync");
+                let mut last_flush: HashMap<usize, Instant> = HashMap::new();
                 while alive.load(Ordering::SeqCst) {
                     let now = Instant::now();
                     let controllers = rm.controllers();
                     let mut dirty_controllers: HashSet<usize> = HashSet::new();
+                    let mut unchanged_controllers: HashSet<usize> = HashSet::new();
 
+                    let any_running;
+                    // When the next frame of any running measure is due.
+                    let mut next_due: Option<Instant> = None;
                     {
                         let mut guard = measures.lock();
+                        any_running = guard.iter().any(|m| m.running);
                         for m in guard.iter_mut() {
                             if !m.running {
                                 continue;
@@ -160,9 +182,13 @@ impl HardwareSyncEngine {
                                 .map(|t| now.saturating_duration_since(t) >= frame_interval)
                                 .unwrap_or(true);
                             if !should_render {
+                                let due = m.last_frame.unwrap_or(now) + frame_interval;
+                                next_due = Some(next_due.map_or(due, |d| d.min(due)));
                                 continue;
                             }
                             m.last_frame = Some(now);
+                            let due = now + frame_interval;
+                            next_due = Some(next_due.map_or(due, |d| d.min(due)));
 
                             let alpha = (4.0 / fps as f64).clamp(0.05, 1.0);
                             m.smoothed_value += (m.current_value - m.smoothed_value) * alpha;
@@ -172,7 +198,11 @@ impl HardwareSyncEngine {
                                 .scale((m.brightness.min(100) as f32) / 100.0);
 
                             for (c_idx, ctrl_arc) in controllers.iter().enumerate() {
-                                let mut ctrl = ctrl_arc.lock();
+                                // Held by its writer while the device is being updated: this
+                                // controller sits the frame out and takes the next one.
+                                let Some(mut ctrl) = ctrl_arc.try_lock() else {
+                                    continue;
+                                };
                                 let ctrl_name = ctrl.state().name.clone();
                                 let zone_count = ctrl.state().zones.len();
                                 for z_idx in 0..zone_count {
@@ -198,24 +228,35 @@ impl HardwareSyncEngine {
                                         reverse,
                                         br,
                                     );
+                                    let changed = ctrl.state().zone_colors(z_idx) != Some(&rendered[..]);
                                     if ctrl.state_mut().set_zone_colors(z_idx, &rendered).is_ok() {
-                                        dirty_controllers.insert(c_idx);
+                                        if changed {
+                                            dirty_controllers.insert(c_idx);
+                                        } else {
+                                            unchanged_controllers.insert(c_idx);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
+                    // A frame that changed nothing is not written again, except once a second:
+                    // some devices fall back to their own effect when updates stop.
+                    for c_idx in unchanged_controllers {
+                        let stale = last_flush.get(&c_idx).is_none_or(|t| now.duration_since(*t) >= KEEPALIVE);
+                        if stale {
+                            dirty_controllers.insert(c_idx);
+                        }
+                    }
                     for c_idx in dirty_controllers {
                         if let Some(ctrl_arc) = controllers.get(c_idx) {
-                            let mut ctrl = ctrl_arc.lock();
-                            if let Err(e) = ctrl.device_update_leds() {
-                                warn!("Hardware Sync LED update failed: {e}");
-                            }
+                            last_flush.insert(c_idx, now);
+                            flusher.flush(ctrl_arc);
                         }
                     }
 
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(pause_until(next_due, any_running));
                 }
                 info!("Embedded OpenRGB Hardware Sync thread stopped");
             })

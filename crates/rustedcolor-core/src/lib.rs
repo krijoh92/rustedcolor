@@ -1,5 +1,6 @@
 pub mod color;
 pub mod controller;
+pub mod flusher;
 pub mod gpu_i2c_windows;
 pub mod i2c_linux;
 pub mod mock_transport;
@@ -20,6 +21,7 @@ mod tests;
 
 pub use color::RgbColor;
 pub use controller::{ControllerState, RgbController};
+pub use flusher::DeviceFlusher;
 pub use gpu_i2c_windows::enumerate_windows_gpu_i2c_buses;
 #[cfg(target_os = "windows")]
 pub use gpu_i2c_windows::{WindowsNvapiI2cBus, open_nvapi_i2c_bus};

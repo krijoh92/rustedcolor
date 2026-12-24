@@ -1,14 +1,14 @@
 use anyhow::Result;
-use rustedcolor_core::{ResourceManager, RgbColor};
+use rustedcolor_core::{DeviceFlusher, ResourceManager, RgbColor};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::audio::AudioCapture;
 use crate::effect::{EffectParams, RgbEffect, ZoneTarget};
@@ -36,6 +36,20 @@ pub struct EffectInstance {
     effect: Box<dyn RgbEffect>,
     last_tick: Instant,
 }
+
+/// How long the render loop sleeps: until the next frame is due, so that a frame is not up
+/// to a whole fixed tick late (an 8 ms tick turned 60 fps into 41), but never spinning, and
+/// rarely when nothing is running.
+fn pause_until(next_due: Option<Instant>, any_running: bool) -> Duration {
+    if !any_running {
+        return Duration::from_millis(50);
+    }
+    let wait = next_due.map_or(Duration::from_millis(8), |due| due.saturating_duration_since(Instant::now()));
+    wait.clamp(Duration::from_millis(1), Duration::from_millis(8))
+}
+
+/// Longest a controller goes without a device write while something drives it.
+const KEEPALIVE: Duration = Duration::from_secs(1);
 
 impl EffectInstance {
     pub fn slider2_label(&self) -> Option<&'static str> {
@@ -84,14 +98,23 @@ impl EffectsEngine {
             .spawn(move || {
                 info!("Embedded OpenRGB Effects engine thread started");
                 let mut audio = AudioCapture::new();
+                // Device writes happen on a thread per controller, so a slow device limits
+                // its own frame rate and not everyone's.
+                let flusher = DeviceFlusher::new("Effects");
+                let mut last_flush: HashMap<usize, Instant> = HashMap::new();
                 while alive.load(Ordering::SeqCst) {
                     let now = Instant::now();
                     let mut dirty_controllers: HashSet<usize> = HashSet::new();
+                    let mut unchanged_controllers: HashSet<usize> = HashSet::new();
                     let controllers = rm.controllers();
                     let mut any_audio_running = false;
+                    let any_running;
+                    // When the next frame of any running effect is due.
+                    let mut next_due: Option<Instant> = None;
 
                     {
                         let mut guard = instances.lock();
+                        any_running = guard.iter().any(|inst| inst.running);
                         for inst in guard.iter_mut() {
                             if !inst.running {
                                 inst.last_tick = now;
@@ -105,9 +128,13 @@ impl EffectsEngine {
                             let min_interval = Duration::from_secs_f32(1.0 / fps);
                             let elapsed = now.saturating_duration_since(inst.last_tick);
                             if elapsed < min_interval {
+                                let due = inst.last_tick + min_interval;
+                                next_due = Some(next_due.map_or(due, |d| d.min(due)));
                                 continue;
                             }
                             inst.last_tick = now;
+                            let due = now + min_interval;
+                            next_due = Some(next_due.map_or(due, |d| d.min(due)));
                             let dt = elapsed.as_secs_f32().min(0.25);
 
                             // Always update 32-LED preview buffer
@@ -126,7 +153,11 @@ impl EffectsEngine {
 
                             // Push to assigned controller zones (or all if select_all)
                             for (c_idx, ctrl_arc) in controllers.iter().enumerate() {
-                                let mut ctrl = ctrl_arc.lock();
+                                // Held by its writer while the device is being updated: this
+                                // controller sits the frame out and takes the next one.
+                                let Some(mut ctrl) = ctrl_arc.try_lock() else {
+                                    continue;
+                                };
                                 let ctrl_name = ctrl.state().name.clone();
                                 let zone_count = ctrl.state().zones.len();
                                 for z_idx in 0..zone_count {
@@ -160,8 +191,13 @@ impl EffectsEngine {
                                         };
                                         *slot = inst.preview[idx];
                                     }
+                                    let changed = ctrl.state().zone_colors(z_idx) != Some(&buf[..]);
                                     if ctrl.state_mut().set_zone_colors(z_idx, &buf).is_ok() {
-                                        dirty_controllers.insert(c_idx);
+                                        if changed {
+                                            dirty_controllers.insert(c_idx);
+                                        } else {
+                                            unchanged_controllers.insert(c_idx);
+                                        }
                                     }
                                 }
                             }
@@ -172,16 +208,22 @@ impl EffectsEngine {
                         audio.stop();
                     }
 
+                    // A frame that changed nothing is not written again, except once a second:
+                    // some devices fall back to their own effect when updates stop.
+                    for c_idx in unchanged_controllers {
+                        let stale = last_flush.get(&c_idx).is_none_or(|t| now.duration_since(*t) >= KEEPALIVE);
+                        if stale {
+                            dirty_controllers.insert(c_idx);
+                        }
+                    }
                     for c_idx in dirty_controllers {
                         if let Some(ctrl_arc) = controllers.get(c_idx) {
-                            let mut ctrl = ctrl_arc.lock();
-                            if let Err(e) = ctrl.device_update_leds() {
-                                warn!("Effects LED update failed: {e}");
-                            }
+                            last_flush.insert(c_idx, now);
+                            flusher.flush(ctrl_arc);
                         }
                     }
 
-                    thread::sleep(Duration::from_millis(8));
+                    thread::sleep(pause_until(next_due, any_running));
                 }
                 info!("Embedded OpenRGB Effects engine thread stopped");
             })
