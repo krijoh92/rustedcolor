@@ -716,8 +716,14 @@ impl IpcClient {
         }
     }
 
-    #[cfg(unix)]
     pub fn call(&self, req: &IpcRequest) -> Result<IpcResponse> {
+        Ok(serde_json::from_str(self.call_raw(req)?.trim())?)
+    }
+
+    /// The daemon's reply as it came over the wire, for callers that want to compare two
+    /// replies without parsing them.
+    #[cfg(unix)]
+    pub fn call_raw(&self, req: &IpcRequest) -> Result<String> {
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(&self.sock_path)?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
@@ -727,12 +733,11 @@ impl IpcClient {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        let resp: IpcResponse = serde_json::from_str(line.trim())?;
-        Ok(resp)
+        Ok(line)
     }
 
     #[cfg(not(unix))]
-    pub fn call(&self, req: &IpcRequest) -> Result<IpcResponse> {
+    pub fn call_raw(&self, req: &IpcRequest) -> Result<String> {
         use std::net::TcpStream;
         let mut stream = TcpStream::connect(WINDOWS_IPC_ADDR)?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
@@ -742,8 +747,7 @@ impl IpcClient {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        let resp: IpcResponse = serde_json::from_str(line.trim())?;
-        Ok(resp)
+        Ok(line)
     }
 }
 

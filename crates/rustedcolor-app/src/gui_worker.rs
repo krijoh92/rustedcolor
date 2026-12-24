@@ -34,7 +34,8 @@ pub struct Published {
     pub epoch: u64,
     /// Every queued request up to this sequence number had been handled before the fetch.
     pub done_seq: u64,
-    pub snapshot: UiSnapshot,
+    /// `None` when nothing has changed since the snapshot published before.
+    pub snapshot: Option<UiSnapshot>,
 }
 
 #[derive(Default)]
@@ -90,6 +91,9 @@ fn run(
     epoch: Arc<AtomicU64>,
 ) {
     let mut done_seq = 0u64;
+    let mut last_raw = String::new();
+    // The newest request a published snapshot has accounted for.
+    let mut published_seq = 0u64;
     loop {
         let first = match rx.recv_timeout(POLL_INTERVAL) {
             Ok(msg) => Some(msg),
@@ -115,17 +119,33 @@ fn run(
         done_seq = newest_seq;
 
         let fetch_epoch = epoch.load(Ordering::SeqCst);
-        let fetched = match client.call(&IpcRequest::GetSnapshot) {
-            Ok(IpcResponse::Snapshot(s)) => Some(*s),
-            _ => None,
+        // An idle daemon returns the same snapshot every time. Parsing it, publishing it and
+        // repainting the window for it 12 times a second kept an idle window busy, so an
+        // unchanged reply is dropped here. After requests have run a snapshot is always
+        // published: the UI has shown their effect in advance and needs the daemon's word.
+        let owes_snapshot = done_seq > published_seq;
+        let fetched = match client.call_raw(&IpcRequest::GetSnapshot) {
+            Ok(raw) if !owes_snapshot && raw == last_raw => None,
+            Ok(raw) => match serde_json::from_str(raw.trim()) {
+                Ok(IpcResponse::Snapshot(s)) => {
+                    last_raw = raw;
+                    Some(*s)
+                }
+                _ => None,
+            },
+            Err(_) => None,
         };
 
+        if fetched.is_none() && status.is_none() {
+            continue;
+        }
         let mut guard = shared.lock();
         if let Some(snapshot) = fetched {
+            published_seq = done_seq;
             guard.published = Some(Published {
                 epoch: fetch_epoch,
                 done_seq,
-                snapshot,
+                snapshot: Some(snapshot),
             });
         }
         if status.is_some() {

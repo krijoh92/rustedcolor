@@ -2,7 +2,6 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rustedcolor_core::{ControllerState, MatrixMap, ModeFlags, RgbColor};
 use rustedcolor_effects::{ZoneTarget, available_effects};
 use rustedcolor_hardware_sync::{ColorStop, SyncZoneTarget};
-use std::time::Duration;
 
 use crate::gui_worker::{GuiWorker, apply_optimistic, touches_hardware};
 use crate::icons;
@@ -143,8 +142,9 @@ impl RustedColorGui {
         }
         if let Some(published) = published
             && published.epoch >= self.worker.current_epoch()
+            && let Some(snapshot) = published.snapshot
         {
-            self.snap = published.snapshot;
+            self.snap = snapshot;
             self.pending.retain(|(seq, _)| *seq > published.done_seq);
             self.reapply_pending();
         }
@@ -1534,7 +1534,8 @@ impl eframe::App for RustedColorGui {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        ctx.request_repaint_after(Duration::from_millis(50));
+        // No timed repaint: egui repaints on input, and the worker asks for one whenever the
+        // daemon's state changes. An idle window then costs nothing.
         let p = self.theme.palette();
 
         // Left Primary Navigation Rail
