@@ -9,6 +9,7 @@ pub mod dream_cheeky;
 pub mod edifier_halo;
 pub mod evga_usb;
 pub mod gamesir;
+pub mod glorious_o3;
 pub mod holtek;
 pub mod instant_mouse;
 pub mod key_names;
@@ -226,4 +227,8 @@ pub fn register_detectors(rm: &ResourceManager) {
     // 34. Wushi L50 (JSAUX RGB Docking Station)
     rm.register_hid_detector("Wushi L50 USB", Box::new(wushi::detect_wushi_l50));
     register_specs_udev(rm, "Wushi L50 USB", wushi::WUSHI_SPECS);
+
+    // 35. Glorious Model O 3 Wireless (V3 receiver + USB cable)
+    rm.register_hid_detector("Glorious Model O 3", Box::new(glorious_o3::detect_glorious_o3));
+    register_specs_udev(rm, "Glorious Model O 3", glorious_o3::GLORIOUS_O3_SPECS);
 }

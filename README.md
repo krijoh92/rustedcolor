@@ -42,7 +42,7 @@ This port was started out of frustration with random crashes in the C++/Qt OpenR
 ## Supported Hardware (Current Batches)
 
 - **Motherboards**: Gigabyte RGB Fusion 2 USB (`IT5711` / `IT8297` / `IT5702` with hardware RGB calibration), ASUS Aura USB, MSI Mystic Light USB
-- **Mice & Peripherals**: Razer Extended Matrix (Cobra, Cobra Pro, DeathAdder V2, Viper series, Basilisk V3, Naga X, Firefly V2, Goliathus Extended), Logitech Lightsync (HID++ 2.0), SteelSeries Rival/Aerox/QcK, HyperX Pulsefire/Alloy, Wooting HE keyboards
+- **Mice & Peripherals**: Razer Extended Matrix (Cobra, Cobra Pro, DeathAdder V2, Viper series, Basilisk V3, Naga X, Firefly V2, Goliathus Extended), Logitech Lightsync (HID++ 2.0), SteelSeries Rival/Aerox/QcK, HyperX Pulsefire/Alloy, Glorious Model O 3 Wireless (V3 receiver or cable, firmware 1.3.3+), Wooting HE keyboards
 - **LED Controllers**: Corsair Lighting Node PRO/CORE, Corsair Commander PRO, NZXT Hue 2 / Smart Device V2 / RGB & Fan Controller
 - **DRAM (Linux I2C/SMBus)**: ENE SMBus DRAM (G.Skill Trident Z, etc.), Corsair Vengeance RGB Pro / Dominator Platinum
 - **Virtual**: Built-in virtual strip controller (`--virtual-device`) for headless testing

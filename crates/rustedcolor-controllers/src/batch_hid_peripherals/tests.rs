@@ -1155,3 +1155,120 @@ fn regression_klipsch_lumina_skips_when_no_state_report() {
     // State query was sent before returning Err
     assert_eq!(mock.writes().len(), 1);
 }
+
+fn glorious_o3_reply(cmd: u8, data: &[u8]) -> Vec<u8> {
+    let mut r = vec![0u8; 64];
+    r[0] = 0x03;
+    r[1] = 0xBB;
+    r[2] = cmd;
+    r[3] = data.len() as u8;
+    r[4..4 + data.len()].copy_from_slice(data);
+    r
+}
+
+fn glorious_o3_open(mock: &MockHidTransport, wired: bool) -> glorious_o3::GloriousO3Controller {
+    mock.push_feature_response(glorious_o3_reply(0x99, b"MOUSE_O3_WIRELESS"));
+    mock.push_feature_response(glorious_o3_reply(0x80, &[1, 3, 3]));
+    mock.push_feature_response(glorious_o3_reply(0x94, &[0x01, 100, 50, 0, 35, 0x08, 0, 0, 0, 0]));
+    glorious_o3::GloriousO3Controller::open_with_delay(
+        Box::new(mock.clone()),
+        "Glorious Model O 3 Wireless",
+        "HID: o3".into(),
+        "".into(),
+        wired,
+        std::time::Duration::ZERO,
+    )
+    .unwrap()
+}
+
+#[test]
+fn test_35_glorious_o3_reads_state_and_writes_lighting() {
+    let mock = MockHidTransport::new();
+    let mut ctrl = glorious_o3_open(&mock, false);
+    assert_eq!(ctrl.state().device_type, DeviceType::Mouse);
+    assert_eq!(ctrl.state().version, "1.3.3");
+    assert_eq!(ctrl.state().modes[ctrl.state().active_mode].name, "Glorious Mode");
+    assert_eq!(ctrl.state().modes[ctrl.state().active_mode].brightness, 50);
+    assert_eq!(ctrl.state().modes[ctrl.state().active_mode].speed, 35);
+    let queries = mock.feature_reports_sent();
+    assert_eq!(&queries[0][..5], &[0x03, 0xBB, 0x99, 0x01, 0x01]);
+    assert_eq!(&queries[2][..3], &[0x03, 0xBB, 0x94]);
+    mock.clear();
+
+    // Nothing changed: no write.
+    ctrl.device_update_mode().unwrap();
+    assert!(mock.feature_reports_sent().is_empty());
+
+    // Static red at wireless brightness 80; the wired brightness byte is left alone.
+    let idx = ctrl.state().find_mode_index("Static").unwrap();
+    ctrl.state_mut().active_mode = idx;
+    ctrl.state_mut().modes[idx].brightness = 80;
+    ctrl.state_mut().colors[0] = RgbColor::from_rgb(0xFF, 0x00, 0x00);
+    ctrl.device_update_mode().unwrap();
+    let sent = mock.feature_reports_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len(), 64);
+    assert_eq!(
+        &sent[0][..14],
+        &[0x03, 0xBB, 0x14, 0x0A, 0x05, 100, 80, 0, 35, 0x08, 0x01, 0xFF, 0x00, 0x00]
+    );
+    mock.clear();
+
+    // A colour change writes once; the same colour again, and one that follows too fast, don't.
+    ctrl.state_mut().colors[0] = RgbColor::from_rgb(0x00, 0xFF, 0x00);
+    ctrl.device_update_leds().unwrap();
+    ctrl.device_update_leds().unwrap();
+    ctrl.state_mut().colors[0] = RgbColor::from_rgb(0x00, 0x00, 0xFF);
+    ctrl.device_update_leds().unwrap();
+    let sent = mock.feature_reports_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(&sent[0][10..14], &[0x01, 0x00, 0xFF, 0x00]);
+    mock.clear();
+
+    // A mode without a colour clears the colour bytes.
+    let idx = ctrl.state().find_mode_index("Wave").unwrap();
+    ctrl.state_mut().active_mode = idx;
+    ctrl.device_update_mode().unwrap();
+    let sent = mock.feature_reports_sent();
+    assert_eq!(&sent[0][4..14], &[0x0A, 100, 50, 0, 35, 0x08, 0, 0, 0, 0]);
+}
+
+#[test]
+fn test_35_glorious_o3_wired_brightness_and_other_models() {
+    let mock = MockHidTransport::new();
+    let mut ctrl = glorious_o3_open(&mock, true);
+    assert_eq!(ctrl.state().modes[ctrl.state().active_mode].brightness, 100);
+    mock.clear();
+    let idx = ctrl.state().active_mode;
+    ctrl.state_mut().modes[idx].brightness = 30;
+    ctrl.device_update_mode().unwrap();
+    assert_eq!(&mock.feature_reports_sent()[0][4..7], &[0x01, 30, 50]);
+
+    // Another mouse on the same receiver is refused.
+    let mock = MockHidTransport::new();
+    mock.push_feature_response(glorious_o3_reply(0x99, b"MOUSE_D3_WIRELESS"));
+    assert!(
+        glorious_o3::GloriousO3Controller::open_with_delay(
+            Box::new(mock.clone()),
+            "Glorious Model O 3 Wireless",
+            "HID: o3".into(),
+            "".into(),
+            false,
+            std::time::Duration::ZERO,
+        )
+        .is_err()
+    );
+
+    // A sleeping mouse (no replies) still opens, with the factory defaults.
+    let mock = MockHidTransport::new();
+    let ctrl = glorious_o3::GloriousO3Controller::open_with_delay(
+        Box::new(mock.clone()),
+        "Glorious Model O 3 Wireless",
+        "HID: o3".into(),
+        "".into(),
+        false,
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(ctrl.state().modes[ctrl.state().active_mode].name, "Glorious Mode");
+}
